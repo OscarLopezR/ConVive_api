@@ -26,6 +26,9 @@ _PETS = {"yes": 1.0, "small": 0.5, "no": 0.0}
 
 OCCUPATION_LABEL = {"student": "Estudiante", "professional": "Profesional", "other": "Otra ocupación"}
 SCHEDULE_LABEL = {"day": "Horario diurno", "night": "Horario nocturno", "mixed": "Horario mixto"}
+SCHEDULE_SHORT = {"day": "Diurno", "night": "Nocturno", "mixed": "Mixto"}
+CLEANLINESS_LABEL = {"high": "Limpieza alta", "medium": "Limpieza media", "low": "Limpieza relajada"}
+VISITS_LABEL = {"low": "Visitas bajas", "medium": "Visitas medias", "high": "Visitas altas"}
 
 
 def norm(value: str | None) -> str | None:
@@ -43,6 +46,7 @@ def _indifferent(value: str | None) -> bool:
 class Match:
     percent: float
     reasons: list[str]  # criterios con coincidencia total, para mostrar en la tarjeta
+    criteria: list[tuple[str, float]]  # (criterio, puntaje 0-1) para el detalle
 
 
 def profile_complete(user: Usuario) -> bool:
@@ -100,4 +104,8 @@ def compute_match(tenant: Usuario, landlord: Usuario, today: date | None = None)
         return None
 
     percent = round(sum(s for _, s in scores) / len(scores) * 100, 1)
-    return Match(percent=percent, reasons=[label for label, s in scores if s >= 1.0])
+    return Match(
+        percent=percent,
+        reasons=[label for label, s in scores if s >= 1.0],
+        criteria=scores,
+    )

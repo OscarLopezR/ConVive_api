@@ -1,4 +1,6 @@
 .env
 .venv/
+uploads/
+private_docs/
 __pycache__/
 *.pyc

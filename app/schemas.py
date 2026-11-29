@@ -1,5 +1,6 @@
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -52,6 +53,168 @@ def age_on(born: date, today: date | None = None) -> int:
     return today.year - born.year - ((today.month, today.day) < (born.month, born.day))
 
 
+def validate_phone(v: str | None) -> str | None:
+    if v is None or not v.strip():
+        return None
+    digits = re.sub(r"[\s\-()]", "", v)
+    if not re.fullmatch(r"\d{10}", digits):
+        raise ValueError("El teléfono debe tener 10 dígitos.")
+    return digits
+
+
+def validate_birth(v: date) -> date:
+    age = age_on(v)
+    if age < 0:
+        raise ValueError("La fecha de nacimiento no puede ser futura.")
+    if age < MIN_AGE:
+        raise ValueError(f"Debes ser mayor de {MIN_AGE} años para registrarte.")
+    if age > MAX_AGE:
+        raise ValueError("La fecha de nacimiento no es válida.")
+    return v
+
+
+class RoomCreateIn(BaseModel):
+    """Publicación de una habitación por un arrendador."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    titulo: str = Field(min_length=3, max_length=100)
+    descripcion: str | None = Field(default=None, max_length=1000)
+    precio: Decimal = Field(gt=0, le=Decimal("1000000"), max_digits=10, decimal_places=2)
+    metros: Decimal | None = Field(default=None, gt=0, le=Decimal("1000"), max_digits=6, decimal_places=2)
+    reglas: str | None = Field(default=None, max_length=1000)
+
+    serv_agua: bool = False
+    serv_luz: bool = False
+    serv_internet: bool = False
+    serv_gas: bool = False
+
+    calle: str = Field(min_length=1, max_length=100)
+    exterior: str | None = Field(default=None, max_length=20)
+    interior: str | None = Field(default=None, max_length=20)
+    colonia: str = Field(min_length=1, max_length=100)
+    delegacion: str = Field(min_length=1, max_length=100)
+    estado: str = Field(min_length=1, max_length=100)
+    c_p: str
+
+    @field_validator(
+        "titulo", "descripcion", "reglas", "calle", "exterior", "interior",
+        "colonia", "delegacion", "estado",
+    )
+    @classmethod
+    def _trim(cls, v: str | None, info) -> str | None:
+        if v is None:
+            return None
+        v = v.strip() if "\n" in v else " ".join(v.split())
+        if not v and info.field_name in ("titulo", "calle", "colonia", "delegacion", "estado"):
+            raise ValueError("Este campo es obligatorio.")
+        return v or None
+
+    @field_validator("c_p")
+    @classmethod
+    def _postal(cls, v: str) -> str:
+        v = v.strip()
+        if not re.fullmatch(r"\d{5}", v):
+            raise ValueError("El código postal debe tener 5 dígitos.")
+        return v
+
+
+class RoomUpdateIn(RoomCreateIn):
+    """Edición de una habitación: los mismos datos que al publicar, más su disponibilidad."""
+
+    disponibilidad: bool = True
+
+
+class ContractCreateIn(BaseModel):
+    """Creación de un contrato a partir de una solicitud aceptada."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    solicitud_id: int = Field(gt=0)
+    pago_mes: Decimal = Field(gt=0, le=Decimal("1000000"), max_digits=10, decimal_places=2)
+    deposito: Decimal = Field(ge=0, le=Decimal("1000000"), max_digits=10, decimal_places=2)
+    fecha_inicio: date
+    fecha_fin: date
+    estado: Literal["ACTIVO", "FINALIZADO", "CANCELADO"] = "ACTIVO"
+
+    @model_validator(mode="after")
+    def _check_dates(self):
+        if self.fecha_fin <= self.fecha_inicio:
+            raise ValueError("La fecha de fin debe ser posterior a la fecha de inicio.")
+        return self
+
+
+class ContractStatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    estado: Literal["FINALIZADO", "CANCELADO"]
+
+
+class EvaluationCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    calificacion: int = Field(ge=1, le=5)
+    comentarios: str | None = Field(default=None, max_length=600)
+
+    @field_validator("comentarios")
+    @classmethod
+    def _clean_comment(cls, v: str | None) -> str | None:
+        v = (v or "").strip()
+        return v or None
+
+
+class ApplyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mensaje: str | None = Field(default=None, max_length=500)
+
+    @field_validator("mensaje")
+    @classmethod
+    def _mensaje(cls, v: str | None) -> str | None:
+        v = (v or "").strip()
+        return v or None
+
+
+class ProfileUpdateIn(BaseModel):
+    """Edicion del perfil del inquilino (el correo no se puede cambiar)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    nombre: str = Field(min_length=1, max_length=50)
+    apellidos: str = Field(min_length=1, max_length=100)
+    telefono: str | None = None
+    fecha_nacimiento: date
+
+    occupation: Occupation
+    schedule: Schedule
+    cleanliness: Level
+    visits: Level
+    has_pets: bool
+    accepts_pets: bool
+    age_range: AgeRange
+    gender_preference: Gender
+
+    @field_validator("nombre")
+    @classmethod
+    def _nombre(cls, v: str) -> str:
+        return _clean_name(v, "El nombre")
+
+    @field_validator("apellidos")
+    @classmethod
+    def _apellidos(cls, v: str) -> str:
+        return _clean_name(v, "Los apellidos")
+
+    @field_validator("telefono")
+    @classmethod
+    def _telefono(cls, v: str | None) -> str | None:
+        return validate_phone(v)
+
+    @field_validator("fecha_nacimiento")
+    @classmethod
+    def _birth(cls, v: date) -> date:
+        return validate_birth(v)
+
+
 class RegisterIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -99,12 +262,7 @@ class RegisterIn(BaseModel):
     @field_validator("telefono")
     @classmethod
     def _telefono(cls, v: str | None) -> str | None:
-        if v is None or not v.strip():
-            return None
-        digits = re.sub(r"[\s\-()]", "", v)
-        if not re.fullmatch(r"\d{10}", digits):
-            raise ValueError("El teléfono debe tener 10 dígitos.")
-        return digits
+        return validate_phone(v)
 
     @field_validator("password")
     @classmethod
@@ -114,14 +272,7 @@ class RegisterIn(BaseModel):
     @field_validator("fecha_nacimiento")
     @classmethod
     def _birth(cls, v: date) -> date:
-        age = age_on(v)
-        if age < 0:
-            raise ValueError("La fecha de nacimiento no puede ser futura.")
-        if age < MIN_AGE:
-            raise ValueError(f"Debes ser mayor de {MIN_AGE} años para registrarte.")
-        if age > MAX_AGE:
-            raise ValueError("La fecha de nacimiento no es válida.")
-        return v
+        return validate_birth(v)
 
     @model_validator(mode="after")
     def _role_fields(self):

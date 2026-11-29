@@ -115,6 +115,8 @@ class Habitacion(Base):
     serv_internet: Mapped[bool] = mapped_column(Boolean, default=False)
     serv_gas: Mapped[bool] = mapped_column(Boolean, default=False)
     calle: Mapped[str | None] = mapped_column(String(100))
+    interior: Mapped[str | None] = mapped_column(String(20))
+    exterior: Mapped[str | None] = mapped_column(String(20))
     colonia: Mapped[str | None] = mapped_column(String(100))
     delegacion: Mapped[str | None] = mapped_column(String(100))
     estado: Mapped[str | None] = mapped_column(String(100))
@@ -122,6 +124,62 @@ class Habitacion(Base):
     ID_arrendador: Mapped[int] = mapped_column(ForeignKey("USUARIO.ID"))
 
     arrendador: Mapped[Usuario] = relationship(lazy="joined")
+
+
+class Fotografia(Base):
+    __tablename__ = "FOTOGRAFIAS"
+
+    id: Mapped[int] = mapped_column("ID", Integer, primary_key=True, autoincrement=True)
+    principal: Mapped[bool] = mapped_column(Boolean, default=False)
+    url_fotografias: Mapped[str] = mapped_column(String(500))
+    ID_habitacion: Mapped[int] = mapped_column(ForeignKey("HABITACION.ID"))
+
+
+class Solicitud(Base):
+    __tablename__ = "SOLICITUD"
+
+    id: Mapped[int] = mapped_column("ID", Integer, primary_key=True, autoincrement=True)
+    estado_tramite: Mapped[str] = mapped_column(String(10), default="PENDIENTE")
+    mensaje: Mapped[str | None] = mapped_column(Text)
+    porcentaje: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    fecha_postulacion: Mapped[date] = mapped_column(Date)
+    fecha_fin: Mapped[date | None] = mapped_column(Date)
+    ID_inquilino: Mapped[int] = mapped_column(ForeignKey("USUARIO.ID"))
+    ID_habitacion: Mapped[int] = mapped_column(ForeignKey("HABITACION.ID"))
+
+
+class Evaluacion(Base):
+    __tablename__ = "EVALUACION"
+
+    id: Mapped[int] = mapped_column("ID", Integer, primary_key=True, autoincrement=True)
+    calificacion: Mapped[int] = mapped_column(Integer)
+    comentarios: Mapped[str | None] = mapped_column(Text)
+    fecha: Mapped[date] = mapped_column(Date)
+    ID_evaluador: Mapped[int] = mapped_column(ForeignKey("USUARIO.ID"))
+    ID_evaluado: Mapped[int] = mapped_column(ForeignKey("USUARIO.ID"))
+    ID_contrato: Mapped[int] = mapped_column(ForeignKey("CONTRATO.ID"))
+
+
+class Contrato(Base):
+    __tablename__ = "CONTRATO"
+
+    id: Mapped[int] = mapped_column("ID", Integer, primary_key=True, autoincrement=True)
+    pago_mes: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    deposito: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    estado: Mapped[str] = mapped_column(String(10), default="ACTIVO")
+    fecha_inicio: Mapped[date] = mapped_column(Date)
+    fecha_fin: Mapped[date] = mapped_column(Date)
+    ID_solicitud: Mapped[int] = mapped_column(ForeignKey("SOLICITUD.ID"), unique=True)
+
+
+class DocumentoPdf(Base):
+    __tablename__ = "DOCUMENTO_PDF"
+
+    id: Mapped[int] = mapped_column("ID", Integer, primary_key=True, autoincrement=True)
+    tipo_documento: Mapped[str] = mapped_column(String(50))
+    url_archivo: Mapped[str] = mapped_column(String(255))
+    fecha_generacion: Mapped[datetime] = mapped_column(DateTime)
+    ID_contrato: Mapped[int] = mapped_column(ForeignKey("CONTRATO.ID"))
 
 
 class TokenRecuperacion(Base):

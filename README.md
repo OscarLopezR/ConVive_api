@@ -25,7 +25,3 @@ Documentación interactiva: http://localhost:8000/docs
 | POST | `/auth/recuperar` | Solicita enlace de recuperación (sin SMTP se imprime en consola) |
 | POST | `/auth/recuperar/confirmar` | Cambia la contraseña con el token del enlace |
 
-## Modelo de seguridad
-
-`ROL`, `USUARIO` y `USUARIO_ROL` siguen el esquema del profesor. Las contraseñas
-(`claveDeUsuario`) se guardan con bcrypt y los tokens de recuperación solo como SHA-256.

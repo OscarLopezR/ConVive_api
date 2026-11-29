@@ -6,6 +6,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from ..catalogs import age_range_bounds as _age_range
 from ..config import settings
 from ..database import get_db
 from ..email_service import RESET_SUBJECT, deliver_reset_email
@@ -58,15 +59,6 @@ def _unique_username(db: Session, email: str) -> str:
         n += 1
         candidate = f"{base}{n}"
     return candidate
-
-
-def _age_range(code: str | None) -> tuple[int | None, int | None]:
-    if not code or code == "any":
-        return None, None
-    if code.endswith("+"):
-        return int(code[:-1]), None
-    low, high = code.split("-")
-    return int(low), int(high)
 
 
 def get_current_user(
