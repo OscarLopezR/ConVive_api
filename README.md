@@ -1,27 +1,47 @@
+
 # ConVive API
 
-Backend de ConVive (FastAPI + SQLAlchemy + MySQL/MariaDB).
+Backend de ConVive desarrollado con FastAPI, SQLAlchemy y YugabyteDB (YSQL).
 
-## Puesta en marcha
+## Puesta en marcha local
 
-```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env        # edita DATABASE_URL y SECRET_KEY
-python -m app.seed            # hash de contraseñas de prueba (Convive123)
-uvicorn app.main:app --reload
-```
+1. Crear y activar el entorno virtual:
+
+   ```powershell
+   python -m venv .venv
+   .venv\Scripts\activate
+   ```
+
+2. Instalar dependencias:
+
+   ```powershell
+   pip install -r requirements.txt
+   ```
+
+3. Configurar las variables de entorno en `.env`:
+   - DB_HOST
+   - DB_PORT
+   - DB_NAME
+   - DB_USER
+   - DB_PASSWORD
+   - DB_SSLROOTCERT
+
+4. Comprobar la conexión:
+
+   ```powershell
+   python -m app.check_db
+   ```
+
+5. Iniciar la API:
+
+   ```powershell
+   uvicorn app.main:app --reload
+   ```
 
 Documentación interactiva: http://localhost:8000/docs
 
-## Endpoints
+## Base de datos
 
-| Método | Ruta | Descripción |
-|---|---|---|
-| POST | `/auth/register` | Crea cuenta (role `tenant` o `landlord`) y devuelve JWT |
-| POST | `/auth/login` | Inicia sesión con email y contraseña |
-| GET | `/auth/me` | Usuario actual (Bearer token) |
-| POST | `/auth/recuperar` | Solicita enlace de recuperación (sin SMTP se imprime en consola) |
-| POST | `/auth/recuperar/confirmar` | Cambia la contraseña con el token del enlace |
+La aplicación utiliza YugabyteDB mediante el protocolo PostgreSQL (YSQL).
 
+Las fotografías y los documentos PDF se almacenan en directorios del sistema de archivos configurados mediante UPLOADS_DIR y PRIVATE_DOCS_DIR.

@@ -1,19 +1,29 @@
-"""Diagnostico de conexion. Uso: python -m app.check_db"""
-import os
+
+"""Diagnóstico de conexión con YugabyteDB Aeon. Uso: python -m app.check_db"""
 
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
 
-from .config import settings
 from .database import engine
+from .config import settings
 
-url = make_url(settings.DATABASE_URL)
-print("Variable de entorno DATABASE_URL del sistema:", "SI (anula el .env)" if os.environ.get("DATABASE_URL") else "no")
-print(f"Usuario: {url.username!r}  Host: {url.host}  Puerto: {url.port}  BD: {url.database}")
-print("Contraseña configurada:", "SI" if url.password else "NO (vacía)")
+
+print("Host:", settings.DB_HOST)
+print("Puerto:", settings.DB_PORT)
+print("Base de datos:", settings.DB_NAME)
+print("Usuario:", settings.DB_USER)
+print("Certificado configurado:", "SI" if settings.DB_SSLROOTCERT else "NO")
 
 try:
     with engine.connect() as conn:
-        print("Conexión OK. Usuarios en la tabla:", conn.execute(text("SELECT COUNT(*) FROM USUARIO")).scalar())
+        result = conn.execute(
+            text("SELECT current_database(), current_user, version()")
+        ).one()
+
+        print("\nCONEXION EXITOSA")
+        print("Base de datos:", result[0])
+        print("Usuario conectado:", result[1])
+        print("Servidor:", result[2])
+
 except Exception as exc:
-    print("FALLO:", exc.__class__.__name__, "-", str(exc).splitlines()[0])
+    print("\nFALLO DE CONEXION")
+    print(type(exc).__name__, "-", str(exc).splitlines()[0])
