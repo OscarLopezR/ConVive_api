@@ -9,3 +9,4 @@ pydantic[email]>=2.7
 pydantic-settings>=2.3
 python-multipart>=0.0.9
 psycopg[binary]>=3.2
+sqlglot>=30.36.0

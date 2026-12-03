@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-
+from fastapi.openapi.utils import get_openapi
 from .config import settings
 from .errors import validation_exception_handler
 from .storage import uploads_root
@@ -37,3 +37,31 @@ app.mount("/uploads", StaticFiles(directory=uploads_root()), name="uploads")
 @app.get("/health", tags=["health"])
 def health():
     return {"status": "ok"}
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    openapi_schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        routes=app.routes,
+    )
+
+    # Corregir la representación de los archivos para Swagger UI.
+    schema_name = (
+        "Body_upload_room_photos_arrendador_habitaciones__room_id__fotos_post"
+    )
+
+    upload_schema = openapi_schema["components"]["schemas"].get(schema_name)
+
+    if upload_schema:
+        upload_schema["properties"]["files"]["items"] = {
+            "type": "string",
+            "format": "binary",
+        }
+
+    app.openapi_schema = openapi_schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
