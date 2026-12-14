@@ -125,6 +125,50 @@ class RoomUpdateIn(RoomCreateIn):
     disponibilidad: bool = True
 
 
+CURP_RE = re.compile(r"^[A-Z]{4}\d{6}[HMX][A-Z]{5}[A-Z0-9]\d$")
+CLAVE_ELECTOR_RE = re.compile(r"^[A-ZÑ0-9]{18}$")
+
+
+def clean_and_validate_ine_fields(
+    clave_elector: str, curp: str | None, domicilio: str
+) -> tuple[str, str, str]:
+    clave = re.sub(r"[\s\-]", "", (clave_elector or "").upper())
+    if not CLAVE_ELECTOR_RE.match(clave):
+        raise ValueError(
+            "La Clave de Elector del INE debe tener exactamente 18 caracteres alfanuméricos."
+        )
+
+    curp_clean = re.sub(r"[\s\-]", "", (curp or "").upper())
+    if not curp_clean or not CURP_RE.match(curp_clean):
+        raise ValueError("Ingresa una CURP válida de 18 caracteres tal como aparece en tu INE.")
+
+    dom_clean = " ".join((domicilio or "").split())
+    if len(dom_clean) < 8 or len(dom_clean) > 220:
+        raise ValueError("Ingresa el domicilio tal como aparece en tu INE (8 a 220 caracteres).")
+
+    return clave, curp_clean, dom_clean
+
+
+class IneDataIn(BaseModel):
+    """Datos escritos de acreditación de identidad con credencial INE."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    clave_elector: str = Field(min_length=18, max_length=22)
+    curp: str = Field(min_length=18, max_length=22)
+    domicilio: str = Field(min_length=8, max_length=220)
+
+    @model_validator(mode="after")
+    def _validate_all(self):
+        clave, curp_c, dom = clean_and_validate_ine_fields(
+            self.clave_elector, self.curp, self.domicilio
+        )
+        self.clave_elector = clave
+        self.curp = curp_c
+        self.domicilio = dom
+        return self
+
+
 class ContractCreateIn(BaseModel):
     """Creación de un contrato a partir de una solicitud aceptada."""
 
@@ -135,13 +179,40 @@ class ContractCreateIn(BaseModel):
     deposito: Decimal = Field(ge=0, le=Decimal("1000000"), max_digits=10, decimal_places=2)
     fecha_inicio: date
     fecha_fin: date
+    dia_pago: int | None = Field(default=None, ge=1, le=28)
+    testigo_1: str | None = Field(default=None, max_length=100)
+    testigo_2: str | None = Field(default=None, max_length=100)
     estado: Literal["ACTIVO", "FINALIZADO", "CANCELADO"] = "ACTIVO"
+
+    @field_validator("testigo_1", "testigo_2")
+    @classmethod
+    def _clean_witness(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        return _clean_name(v, "El nombre del testigo")
 
     @model_validator(mode="after")
     def _check_dates(self):
         if self.fecha_fin <= self.fecha_inicio:
             raise ValueError("La fecha de fin debe ser posterior a la fecha de inicio.")
         return self
+
+
+class ContractTermsUpdateIn(BaseModel):
+    """Ajuste del día de pago mensual y testigos en un contrato."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dia_pago: int = Field(ge=1, le=28)
+    testigo_1: str | None = Field(default=None, max_length=100)
+    testigo_2: str | None = Field(default=None, max_length=100)
+
+    @field_validator("testigo_1", "testigo_2")
+    @classmethod
+    def _clean_witness(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        return _clean_name(v, "El nombre del testigo")
 
 
 class ContractStatusIn(BaseModel):
@@ -193,6 +264,50 @@ class ProfileUpdateIn(BaseModel):
     accepts_pets: bool
     age_range: AgeRange
     gender_preference: Gender
+
+    @field_validator("nombre")
+    @classmethod
+    def _nombre(cls, v: str) -> str:
+        return _clean_name(v, "El nombre")
+
+    @field_validator("apellidos")
+    @classmethod
+    def _apellidos(cls, v: str) -> str:
+        return _clean_name(v, "Los apellidos")
+
+    @field_validator("telefono")
+    @classmethod
+    def _telefono(cls, v: str | None) -> str | None:
+        return validate_phone(v)
+
+    @field_validator("fecha_nacimiento")
+    @classmethod
+    def _birth(cls, v: date) -> date:
+        return validate_birth(v)
+
+
+class LandlordProfileUpdateIn(BaseModel):
+    """Edición del perfil personal y preferencias de convivencia del arrendador."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    nombre: str = Field(min_length=1, max_length=50)
+    apellidos: str = Field(min_length=1, max_length=100)
+    telefono: str | None = None
+    fecha_nacimiento: date
+
+    occupation: Occupation
+    schedule: Schedule
+    has_pets: bool = False
+
+    tenant_occupation: TenantOccupation
+    tenant_schedule: TenantSchedule
+    tenant_cleanliness: Level
+    visits_allowed: VisitsAllowed
+    pets_allowed: PetsAllowed
+    smoking: Smoking
+    age_range: AgeRange = "any"
+    gender_preference: Gender = "any"
 
     @field_validator("nombre")
     @classmethod
@@ -308,6 +423,7 @@ class UserOut(BaseModel):
     materno: str | None
     email: EmailStr
     telefono: str | None
+    foto: str | None = None
     roles: list[str]
 
 

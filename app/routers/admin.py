@@ -84,10 +84,10 @@ def list_users(
         like = f"%{q}%"
         stmt = stmt.where(
             or_(
-                Usuario.nombre.like(like),
-                Usuario.paterno.like(like),
-                Usuario.email.like(like),
-                Usuario.nombreDeUsuario.like(like),
+                Usuario.nombre.ilike(like),
+                Usuario.paterno.ilike(like),
+                Usuario.email.ilike(like),
+                Usuario.nombreDeUsuario.ilike(like),
             )
         )
     if rol:

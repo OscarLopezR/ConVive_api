@@ -48,6 +48,7 @@ def _user_out(user: Usuario) -> UserOut:
         materno=user.materno,
         email=user.email,
         telefono=user.telefono,
+        foto=user.foto,
         roles=[r.nombreRol for r in user.roles],
     )
 

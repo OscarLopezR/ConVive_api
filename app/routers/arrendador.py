@@ -1,13 +1,21 @@
 from datetime import date, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..catalogs import age_range_bounds, age_range_code
+from ..config import settings
 from ..database import get_db
+from ..email_service import (
+    contract_created_subject,
+    deliver_contract_created_email,
+    deliver_request_decision_email,
+    request_decision_subject,
+)
 from ..matching import (
     CLEANLINESS_LABEL,
     OCCUPATION_LABEL,
@@ -16,12 +24,38 @@ from ..matching import (
     compute_match,
     norm,
 )
-from ..models import Contrato, DocumentoPdf, Evaluacion, Fotografia, Habitacion, Solicitud, Usuario
-from ..pdf_generator import build_contract_pdf, resolve_private_pdf, save_private_pdf
+from ..models import (
+    Contrato,
+    DocumentoPdf,
+    Evaluacion,
+    Fotografia,
+    Habitacion,
+    Perfil,
+    Preferencias,
+    RegistroCorreo,
+    Solicitud,
+    Usuario,
+)
+from ..pdf_generator import (
+    CitizenIneData,
+    ContractLegalExtras,
+    build_contract_pdf,
+    contract_months_count,
+    load_contract_extras,
+    load_user_ine,
+    resolve_private_pdf,
+    save_contract_extras,
+    save_private_ine_record,
+    save_private_pdf,
+    save_user_ine,
+)
 from ..schemas import (
     ContractCreateIn,
     ContractStatusIn,
+    ContractTermsUpdateIn,
     EvaluationCreateIn,
+    IneDataIn,
+    LandlordProfileUpdateIn,
     RoomCreateIn,
     RoomUpdateIn,
     age_on,
@@ -40,6 +74,7 @@ class StatsOut(BaseModel):
 
 class CandidateOut(BaseModel):
     nombre: str
+    foto: str | None = None
     edad: int | None
     ocupacion: str | None
     horario: str | None
@@ -83,6 +118,7 @@ def _candidate(tenant: Usuario) -> CandidateOut:
     p = tenant.perfil
     return CandidateOut(
         nombre=f"{tenant.nombre} {tenant.paterno}",
+        foto=tenant.foto,
         edad=age_on(tenant.fecha_nacimiento) if tenant.fecha_nacimiento else None,
         ocupacion=(OCCUPATION_LABEL.get(norm(p.ocupacion), p.ocupacion) if p and p.ocupacion else None),
         horario=SCHEDULE_SHORT.get(norm(p.horario_actividad)) if p else None,
@@ -175,7 +211,13 @@ def dashboard(
     )
 
 
-def _resolve(db: Session, landlord: Usuario, request_id: int, new_state: str) -> DecisionOut:
+def _resolve(
+    db: Session,
+    background: BackgroundTasks,
+    landlord: Usuario,
+    request_id: int,
+    new_state: Literal["ACEPTADA", "RECHAZADA"],
+) -> DecisionOut:
     solicitud = db.get(Solicitud, request_id)
     room = db.get(Habitacion, solicitud.ID_habitacion) if solicitud else None
     # Una solicitud de otra habitación responde igual que una inexistente.
@@ -183,28 +225,72 @@ def _resolve(db: Session, landlord: Usuario, request_id: int, new_state: str) ->
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Solicitud no encontrada.")
     if solicitud.estado_tramite != "PENDIENTE":
         raise HTTPException(status.HTTP_409_CONFLICT, "Esta solicitud ya fue respondida.")
+
+    tenant = db.get(Usuario, solicitud.ID_inquilino)
     solicitud.estado_tramite = new_state
     solicitud.fecha_fin = date.today()
+
+    accepted = new_state == "ACEPTADA"
+    registro: RegistroCorreo | None = None
+    if tenant is not None and tenant.email:
+        subject = request_decision_subject(accepted, room.titulo)
+        registro = RegistroCorreo(
+            asunto=subject,
+            destinatario=tenant.email[:100],
+            estado_envio="PENDIENTE",
+            fecha_envio=datetime.utcnow(),
+            ID_usuario=tenant.id,
+        )
+        db.add(registro)
+
     db.commit()
+
+    if registro is not None and tenant is not None:
+        base_url = settings.FRONTEND_URL.rstrip("/")
+        action_url = (
+            f"{base_url}/inquilino/solicitudes" if accepted else f"{base_url}/inquilino/explorar"
+        )
+        landlord_full = " ".join(
+            x for x in (landlord.nombre, landlord.paterno, landlord.materno) if x
+        )
+        room_location = ", ".join(p for p in (room.colonia, room.delegacion, room.estado) if p)
+        background.add_task(
+            deliver_request_decision_email,
+            registro_id=registro.id,
+            to=tenant.email,
+            subject=registro.asunto,
+            accepted=accepted,
+            tenant_name=tenant.nombre,
+            landlord_name=landlord_full,
+            landlord_email=landlord.email,
+            landlord_phone=landlord.telefono,
+            room_title=room.titulo,
+            room_location=room_location,
+            room_price=float(room.precio),
+            action_url=action_url,
+        )
+
     return DecisionOut(id=solicitud.id, estado=solicitud.estado_tramite)
 
 
 @router.post("/solicitudes/{request_id}/aceptar", response_model=DecisionOut)
 def accept_request(
     request_id: int,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     landlord: Usuario = Depends(require_role("ARRENDADOR")),
 ):
-    return _resolve(db, landlord, request_id, "ACEPTADA")
+    return _resolve(db, background, landlord, request_id, "ACEPTADA")
 
 
 @router.post("/solicitudes/{request_id}/rechazar", response_model=DecisionOut)
 def reject_request(
     request_id: int,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     landlord: Usuario = Depends(require_role("ARRENDADOR")),
 ):
-    return _resolve(db, landlord, request_id, "RECHAZADA")
+    return _resolve(db, background, landlord, request_id, "RECHAZADA")
 
 
 # ---------------------------------------------------------------------------
@@ -571,12 +657,23 @@ class CandidateDetailOut(BaseModel):
     id: int
     nombre_completo: str
     nombre_corto: str
+    foto: str | None = None
     edad: int | None
     ocupacion: str | None
     limpieza: str | None
     horario: str | None
     mascotas_visitas: str
     tiene_mascotas: bool | None
+    calificacion: float | None = None
+    evaluaciones: int = 0
+
+
+class TenantReviewOut(BaseModel):
+    id: int
+    autor: str
+    calificacion: int
+    comentarios: str | None
+    fecha: date
 
 
 class LandlordRequestItemOut(BaseModel):
@@ -599,9 +696,14 @@ class LandlordRequestsOut(BaseModel):
 class CandidateReviewOut(LandlordRequestItemOut):
     coincidencias: list[str]
     resumen_compatibilidad: str
+    resenas: list[TenantReviewOut] = []
 
 
-def _candidate_detail(tenant: Usuario) -> CandidateDetailOut:
+def _candidate_detail(
+    tenant: Usuario,
+    rating_avg: float | None = None,
+    rating_count: int = 0,
+) -> CandidateDetailOut:
     p = tenant.perfil
     full_name = " ".join(x for x in (tenant.nombre, tenant.paterno, tenant.materno) if x)
     occ = OCCUPATION_LABEL.get(norm(p.ocupacion), p.ocupacion) if p and p.ocupacion else None
@@ -614,12 +716,15 @@ def _candidate_detail(tenant: Usuario) -> CandidateDetailOut:
         id=tenant.id,
         nombre_completo=full_name,
         nombre_corto=f"{tenant.nombre} {tenant.paterno}",
+        foto=tenant.foto,
         edad=age_on(tenant.fecha_nacimiento) if tenant.fecha_nacimiento else None,
         ocupacion=occ,
         limpieza=clean,
         horario=sched,
         mascotas_visitas=f"{pets_txt} · {visits_txt}",
         tiene_mascotas=p.mascotas if p else None,
+        calificacion=round(float(rating_avg), 1) if rating_avg is not None else None,
+        evaluaciones=rating_count,
     )
 
 
@@ -649,13 +754,28 @@ def landlord_requests(
     )
 
     sol_ids = [s.id for s, _, _ in rows]
+    tenant_ids = list({t.id for _, _, t in rows})
     contracts_by_sol: dict[int, int] = {}
+    ratings_by_tenant: dict[int, tuple[float | None, int]] = {}
     if sol_ids:
         contracts_by_sol = dict(
             db.execute(
                 select(Contrato.ID_solicitud, Contrato.id).where(Contrato.ID_solicitud.in_(sol_ids))
             ).all()
         )
+    if tenant_ids:
+        ratings_by_tenant = {
+            uid: (float(avg) if avg is not None else None, int(cnt))
+            for uid, avg, cnt in db.execute(
+                select(
+                    Evaluacion.ID_evaluado,
+                    func.avg(Evaluacion.calificacion),
+                    func.count(Evaluacion.id),
+                )
+                .where(Evaluacion.ID_evaluado.in_(tenant_ids))
+                .group_by(Evaluacion.ID_evaluado)
+            ).all()
+        }
 
     counts = {st: 0 for st in LANDLORD_REQUEST_STATES}
     items: list[LandlordRequestItemOut] = []
@@ -663,6 +783,7 @@ def landlord_requests(
         counts[solicitud.estado_tramite] = counts.get(solicitud.estado_tramite, 0) + 1
         if estado and solicitud.estado_tramite != estado:
             continue
+        r_avg, r_cnt = ratings_by_tenant.get(tenant.id, (None, 0))
         items.append(
             LandlordRequestItemOut(
                 id=solicitud.id,
@@ -671,7 +792,7 @@ def landlord_requests(
                 mensaje=solicitud.mensaje,
                 fecha_postulacion=solicitud.fecha_postulacion,
                 fecha_fin=solicitud.fecha_fin,
-                candidato=_candidate_detail(tenant),
+                candidato=_candidate_detail(tenant, r_avg, r_cnt),
                 habitacion=LandlordRequestRoomOut(
                     id=room.id,
                     titulo=room.titulo,
@@ -703,6 +824,29 @@ def get_candidate_review(
     reasons = match.reasons if match else []
     contrato_id = db.scalar(select(Contrato.id).where(Contrato.ID_solicitud == solicitud.id))
 
+    avg, total = db.execute(
+        select(func.avg(Evaluacion.calificacion), func.count(Evaluacion.id)).where(
+            Evaluacion.ID_evaluado == tenant.id
+        )
+    ).one()
+    review_rows = db.execute(
+        select(Evaluacion, Usuario)
+        .join(Usuario, Usuario.id == Evaluacion.ID_evaluador)
+        .where(Evaluacion.ID_evaluado == tenant.id)
+        .order_by(Evaluacion.fecha.desc(), Evaluacion.id.desc())
+        .limit(10)
+    ).all()
+    resenas = [
+        TenantReviewOut(
+            id=ev.id,
+            autor=f"{autor.nombre} {autor.paterno[0]}." if autor.paterno else autor.nombre,
+            calificacion=ev.calificacion,
+            comentarios=ev.comentarios,
+            fecha=ev.fecha,
+        )
+        for ev, autor in review_rows
+    ]
+
     if reasons:
         joined = ", ".join(r.lower() for r in reasons[:2])
         summary = f"Coincidencia en {joined}. Revisa los horarios y las reglas con {tenant.nombre}."
@@ -716,7 +860,11 @@ def get_candidate_review(
         mensaje=solicitud.mensaje,
         fecha_postulacion=solicitud.fecha_postulacion,
         fecha_fin=solicitud.fecha_fin,
-        candidato=_candidate_detail(tenant),
+        candidato=_candidate_detail(
+            tenant,
+            float(avg) if avg is not None else None,
+            int(total),
+        ),
         habitacion=LandlordRequestRoomOut(
             id=room.id,
             titulo=room.titulo,
@@ -728,6 +876,7 @@ def get_candidate_review(
         contrato_id=contrato_id,
         coincidencias=reasons,
         resumen_compatibilidad=summary,
+        resenas=resenas,
     )
 
 
@@ -753,6 +902,13 @@ class DocumentOut(BaseModel):
     fecha_generacion: datetime
 
 
+class ReceivedEvaluationOut(BaseModel):
+    calificacion: int
+    comentarios: str | None
+    fecha: date
+    evaluador_nombre: str
+
+
 class ContractItemOut(BaseModel):
     id: int
     solicitud_id: int
@@ -761,6 +917,8 @@ class ContractItemOut(BaseModel):
     deposito: float
     fecha_inicio: date
     fecha_fin: date
+    dia_pago: int
+    meses_vigencia: int
     inquilino_id: int
     inquilino_nombre: str
     arrendador_nombre: str
@@ -770,6 +928,13 @@ class ContractItemOut(BaseModel):
     documentos: list[DocumentOut]
     evaluado_por_mi: bool
     mi_calificacion: int | None
+    mi_comentario: str | None = None
+    evaluacion_recibida: ReceivedEvaluationOut | None = None
+    mi_ine_verificado: bool
+    mi_clave_elector: str | None
+    mi_curp: str | None
+    mi_domicilio_ine: str | None
+    inquilino_ine_verificado: bool
 
 
 class ContractsListOut(BaseModel):
@@ -797,23 +962,39 @@ def _ensure_contract_pdf(
     room: Habitacion,
     landlord: Usuario,
     tenant: Usuario,
+    *,
+    force_regenerate: bool = False,
 ) -> DocumentoPdf:
-    """Devuelve el documento PDF del contrato; si no existe o falta el archivo, lo genera."""
+    """Devuelve el documento PDF del contrato; si no existe, falta el archivo o se pide regenerar, lo construye."""
     doc = db.scalars(
         select(DocumentoPdf)
-        .where(DocumentoPdf.ID_contrato == contrato.id)
+        .where(
+            DocumentoPdf.ID_contrato == contrato.id,
+            DocumentoPdf.tipo_documento == "Contrato de arrendamiento",
+        )
         .order_by(DocumentoPdf.id.desc())
     ).first()
 
-    if doc is not None and resolve_private_pdf(doc.url_archivo) is not None:
+    if not force_regenerate and doc is not None and resolve_private_pdf(doc.url_archivo) is not None:
         return doc
+
+    extras = load_contract_extras(
+        contrato.id,
+        default_dia_pago=min(28, max(1, contrato.fecha_inicio.day)),
+        landlord_id=landlord.id,
+        tenant_id=tenant.id,
+    )
+    arr_full = " ".join(x for x in (landlord.nombre, landlord.paterno, landlord.materno) if x)
+    inq_full = " ".join(x for x in (tenant.nombre, tenant.paterno, tenant.materno) if x)
 
     pdf_bytes = build_contract_pdf(
         contrato_id=contrato.id,
-        arrendador_nombre=f"{landlord.nombre} {landlord.paterno}",
+        arrendador_nombre=arr_full,
         arrendador_email=landlord.email,
-        inquilino_nombre=f"{tenant.nombre} {tenant.paterno}",
+        arrendador_telefono=landlord.telefono,
+        inquilino_nombre=inq_full,
         inquilino_email=tenant.email,
+        inquilino_telefono=tenant.telefono,
         habitacion_titulo=room.titulo,
         direccion=_full_address(room),
         servicios=_service_labels(room),
@@ -823,6 +1004,10 @@ def _ensure_contract_pdf(
         fecha_inicio=contrato.fecha_inicio,
         fecha_fin=contrato.fecha_fin,
         estado=contrato.estado,
+        metros=float(room.metros) if room.metros is not None else None,
+        municipio=room.delegacion,
+        entidad=room.estado,
+        extras=extras,
     )
     rel_path = save_private_pdf(pdf_bytes, contrato.id)
 
@@ -878,11 +1063,11 @@ def accepted_applications_without_contract(
         .unique()
         .all()
     )
-    landlord_name = f"{landlord.nombre} {landlord.paterno}"
+    landlord_name = " ".join(x for x in (landlord.nombre, landlord.paterno, landlord.materno) if x)
     return [
         AcceptedApplicationOptionOut(
             solicitud_id=sol.id,
-            inquilino_nombre=f"{tenant.nombre} {tenant.paterno}",
+            inquilino_nombre=" ".join(x for x in (tenant.nombre, tenant.paterno, tenant.materno) if x),
             arrendador_nombre=landlord_name,
             habitacion_id=room.id,
             habitacion_titulo=room.titulo,
@@ -895,6 +1080,7 @@ def accepted_applications_without_contract(
 @router.post("/contratos", response_model=ContractItemOut, status_code=status.HTTP_201_CREATED)
 def create_contract(
     data: ContractCreateIn,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     landlord: Usuario = Depends(require_role("ARRENDADOR")),
 ):
@@ -928,8 +1114,68 @@ def create_contract(
     db.commit()
     db.refresh(contrato)
 
-    doc = _ensure_contract_pdf(db, contrato, room, landlord, tenant)
+    dia_pago = data.dia_pago or min(28, max(1, data.fecha_inicio.day))
+    arr_ine = load_user_ine(landlord.id)
+    inq_ine = load_user_ine(tenant.id)
+    save_contract_extras(
+        contrato.id,
+        ContractLegalExtras(
+            dia_pago=dia_pago,
+            testigo_1=data.testigo_1 or "",
+            testigo_2=data.testigo_2 or "",
+            arrendador_ine=arr_ine,
+            inquilino_ine=inq_ine,
+        ),
+    )
+
+    both_verified = bool(
+        arr_ine.verificado
+        and arr_ine.clave_elector
+        and inq_ine.verificado
+        and inq_ine.clave_elector
+    )
+    docs_out: list[DocumentOut] = []
+    if both_verified:
+        doc = _ensure_contract_pdf(db, contrato, room, landlord, tenant, force_regenerate=True)
+        docs_out.append(
+            DocumentOut(
+                id=doc.id,
+                tipo_documento=doc.tipo_documento,
+                fecha_generacion=doc.fecha_generacion,
+            )
+        )
     loc = " · ".join(p for p in (room.colonia, room.delegacion, room.estado) if p)
+    meses_vigencia = contract_months_count(contrato.fecha_inicio, contrato.fecha_fin)
+    landlord_full = " ".join(x for x in (landlord.nombre, landlord.paterno, landlord.materno) if x)
+    tenant_full = " ".join(x for x in (tenant.nombre, tenant.paterno, tenant.materno) if x)
+
+    if tenant is not None and tenant.email:
+        registro = RegistroCorreo(
+            asunto=contract_created_subject(room.titulo),
+            destinatario=tenant.email[:100],
+            estado_envio="PENDIENTE",
+            fecha_envio=datetime.utcnow(),
+            ID_usuario=tenant.id,
+        )
+        db.add(registro)
+        db.commit()
+        base_url = settings.FRONTEND_URL.rstrip("/")
+        background.add_task(
+            deliver_contract_created_email,
+            registro_id=registro.id,
+            to=tenant.email,
+            subject=registro.asunto,
+            tenant_name=tenant.nombre,
+            landlord_name=landlord_full,
+            room_title=room.titulo,
+            pago_mes=float(contrato.pago_mes),
+            deposito=float(contrato.deposito),
+            dia_pago=dia_pago,
+            fecha_inicio=contrato.fecha_inicio.isoformat(),
+            fecha_fin=contrato.fecha_fin.isoformat(),
+            meses_vigencia=meses_vigencia,
+            action_url=f"{base_url}/inquilino/contrato",
+        )
 
     return ContractItemOut(
         id=contrato.id,
@@ -939,21 +1185,24 @@ def create_contract(
         deposito=float(contrato.deposito),
         fecha_inicio=contrato.fecha_inicio,
         fecha_fin=contrato.fecha_fin,
+        dia_pago=dia_pago,
+        meses_vigencia=meses_vigencia,
         inquilino_id=tenant.id,
-        inquilino_nombre=f"{tenant.nombre} {tenant.paterno}",
-        arrendador_nombre=f"{landlord.nombre} {landlord.paterno}",
+        inquilino_nombre=tenant_full,
+        arrendador_nombre=landlord_full,
         habitacion_id=room.id,
         habitacion_titulo=room.titulo,
         ubicacion=loc,
-        documentos=[
-            DocumentOut(
-                id=doc.id,
-                tipo_documento=doc.tipo_documento,
-                fecha_generacion=doc.fecha_generacion,
-            )
-        ],
+        documentos=docs_out,
         evaluado_por_mi=False,
         mi_calificacion=None,
+        mi_comentario=None,
+        evaluacion_recibida=None,
+        mi_ine_verificado=bool(arr_ine.verificado and arr_ine.clave_elector),
+        mi_clave_elector=arr_ine.clave_elector or None,
+        mi_curp=arr_ine.curp or None,
+        mi_domicilio_ine=arr_ine.domicilio or None,
+        inquilino_ine_verificado=bool(inq_ine.verificado and inq_ine.clave_elector),
     )
 
 
@@ -978,7 +1227,8 @@ def landlord_contracts(
 
     contract_ids = [c.id for c, _, _, _ in rows]
     docs_by_contract: dict[int, list[DocumentOut]] = {}
-    eval_by_contract: dict[int, int] = {}
+    my_eval_by_contract: dict[int, Evaluacion] = {}
+    received_eval_by_contract: dict[int, Evaluacion] = {}
     if contract_ids:
         for d in db.scalars(
             select(DocumentoPdf)
@@ -992,18 +1242,17 @@ def landlord_contracts(
                     fecha_generacion=d.fecha_generacion,
                 )
             )
-        eval_by_contract = dict(
-            db.execute(
-                select(Evaluacion.ID_contrato, Evaluacion.calificacion).where(
-                    Evaluacion.ID_contrato.in_(contract_ids),
-                    Evaluacion.ID_evaluador == landlord.id,
-                )
-            ).all()
-        )
+        for ev in db.scalars(
+            select(Evaluacion).where(Evaluacion.ID_contrato.in_(contract_ids))
+        ).all():
+            if ev.ID_evaluador == landlord.id:
+                my_eval_by_contract[ev.ID_contrato] = ev
+            elif ev.ID_evaluado == landlord.id:
+                received_eval_by_contract[ev.ID_contrato] = ev
 
     counts = {st: 0 for st in CONTRACT_STATES}
     items: list[ContractItemOut] = []
-    landlord_name = f"{landlord.nombre} {landlord.paterno}"
+    landlord_name = " ".join(x for x in (landlord.nombre, landlord.paterno, landlord.materno) if x)
 
     for contrato, solicitud, room, tenant in rows:
         counts[contrato.estado] = counts.get(contrato.estado, 0) + 1
@@ -1011,7 +1260,6 @@ def landlord_contracts(
             continue
         docs = docs_by_contract.get(contrato.id)
         if not docs:
-            # Para contratos iniciales de seed, mostramos el documento de arrendamiento listo para generar/descargar.
             docs = [
                 DocumentOut(
                     id=0,
@@ -1019,8 +1267,21 @@ def landlord_contracts(
                     fecha_generacion=datetime.combine(contrato.fecha_inicio, datetime.min.time()),
                 )
             ]
+        extras = load_contract_extras(
+            contrato.id,
+            default_dia_pago=min(28, max(1, contrato.fecha_inicio.day)),
+            landlord_id=landlord.id,
+            tenant_id=tenant.id,
+        )
+        arr_ine = extras.arrendador_ine or CitizenIneData()
+        inq_ine = extras.inquilino_ine or CitizenIneData()
+
         loc = " · ".join(p for p in (room.colonia, room.delegacion, room.estado) if p)
-        rating = eval_by_contract.get(contrato.id)
+        my_ev = my_eval_by_contract.get(contrato.id)
+        rec_ev = received_eval_by_contract.get(contrato.id)
+        tenant_full = " ".join(
+            x for x in (tenant.nombre, tenant.paterno, tenant.materno) if x
+        )
         items.append(
             ContractItemOut(
                 id=contrato.id,
@@ -1030,19 +1291,115 @@ def landlord_contracts(
                 deposito=float(contrato.deposito),
                 fecha_inicio=contrato.fecha_inicio,
                 fecha_fin=contrato.fecha_fin,
+                dia_pago=extras.dia_pago,
+                meses_vigencia=contract_months_count(contrato.fecha_inicio, contrato.fecha_fin),
                 inquilino_id=tenant.id,
-                inquilino_nombre=f"{tenant.nombre} {tenant.paterno}",
+                inquilino_nombre=tenant_full,
                 arrendador_nombre=landlord_name,
                 habitacion_id=room.id,
                 habitacion_titulo=room.titulo,
                 ubicacion=loc,
                 documentos=docs,
-                evaluado_por_mi=rating is not None,
-                mi_calificacion=rating,
+                evaluado_por_mi=my_ev is not None,
+                mi_calificacion=my_ev.calificacion if my_ev else None,
+                mi_comentario=my_ev.comentarios if my_ev else None,
+                evaluacion_recibida=(
+                    ReceivedEvaluationOut(
+                        calificacion=rec_ev.calificacion,
+                        comentarios=rec_ev.comentarios,
+                        fecha=rec_ev.fecha,
+                        evaluador_nombre=tenant_full,
+                    )
+                    if rec_ev
+                    else None
+                ),
+                mi_ine_verificado=bool(arr_ine.verificado and arr_ine.clave_elector),
+                mi_clave_elector=arr_ine.clave_elector or None,
+                mi_curp=arr_ine.curp or None,
+                mi_domicilio_ine=arr_ine.domicilio or None,
+                inquilino_ine_verificado=bool(inq_ine.verificado and inq_ine.clave_elector),
             )
         )
 
     return ContractsListOut(items=items, conteos=counts)
+
+
+@router.patch("/contratos/{contract_id}/condiciones", response_model=DecisionOut)
+def update_contract_terms(
+    contract_id: int,
+    data: ContractTermsUpdateIn,
+    db: Session = Depends(get_db),
+    landlord: Usuario = Depends(require_role("ARRENDADOR")),
+):
+    contrato, _, room, tenant = _own_contract_bundle(db, landlord, contract_id)
+    extras = load_contract_extras(
+        contrato.id,
+        default_dia_pago=min(28, max(1, contrato.fecha_inicio.day)),
+        landlord_id=landlord.id,
+        tenant_id=tenant.id,
+    )
+    extras.dia_pago = data.dia_pago
+    extras.testigo_1 = data.testigo_1 or ""
+    extras.testigo_2 = data.testigo_2 or ""
+    save_contract_extras(contrato.id, extras)
+    _ensure_contract_pdf(db, contrato, room, landlord, tenant, force_regenerate=True)
+    return DecisionOut(id=contrato.id, estado="ACTUALIZADO")
+
+
+@router.post("/contratos/{contract_id}/ine", response_model=DecisionOut)
+def register_landlord_ine(
+    contract_id: int,
+    data: IneDataIn,
+    db: Session = Depends(get_db),
+    landlord: Usuario = Depends(require_role("ARRENDADOR")),
+):
+    contrato, _, room, tenant = _own_contract_bundle(db, landlord, contract_id)
+
+    ine_data = CitizenIneData(
+        clave_elector=data.clave_elector,
+        curp=data.curp,
+        domicilio=data.domicilio,
+        verificado=True,
+        fecha_verificacion=datetime.utcnow().isoformat(timespec="seconds"),
+    )
+    save_user_ine(landlord.id, ine_data)
+    rel_record = save_private_ine_record(ine_data, contrato.id, "arrendador")
+
+    ine_doc = db.scalars(
+        select(DocumentoPdf).where(
+            DocumentoPdf.ID_contrato == contrato.id,
+            DocumentoPdf.tipo_documento.in_(
+                ("Acreditación INE Arrendador", "Identificación INE Arrendador")
+            ),
+        )
+    ).first()
+    if ine_doc is None:
+        db.add(
+            DocumentoPdf(
+                tipo_documento="Acreditación INE Arrendador",
+                url_archivo=rel_record,
+                fecha_generacion=datetime.utcnow(),
+                ID_contrato=contrato.id,
+            )
+        )
+    else:
+        ine_doc.tipo_documento = "Acreditación INE Arrendador"
+        ine_doc.url_archivo = rel_record
+        ine_doc.fecha_generacion = datetime.utcnow()
+
+    extras = load_contract_extras(
+        contrato.id,
+        default_dia_pago=min(28, max(1, contrato.fecha_inicio.day)),
+        landlord_id=landlord.id,
+        tenant_id=tenant.id,
+    )
+    extras.arrendador_ine = ine_data
+    save_contract_extras(contrato.id, extras)
+    db.commit()
+
+    if extras.inquilino_ine and extras.inquilino_ine.verificado and extras.inquilino_ine.clave_elector:
+        _ensure_contract_pdf(db, contrato, room, landlord, tenant, force_regenerate=True)
+    return DecisionOut(id=contrato.id, estado="INE_VERIFICADO")
 
 
 @router.patch("/contratos/{contract_id}/estado", response_model=DecisionOut)
@@ -1052,7 +1409,7 @@ def update_contract_status(
     db: Session = Depends(get_db),
     landlord: Usuario = Depends(require_role("ARRENDADOR")),
 ):
-    contrato, _, room, _ = _own_contract_bundle(db, landlord, contract_id)
+    contrato, _, room, tenant = _own_contract_bundle(db, landlord, contract_id)
     if contrato.estado != "ACTIVO":
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Solo puedes finalizar o cancelar un contrato activo."
@@ -1070,7 +1427,24 @@ def download_contract_pdf(
     landlord: Usuario = Depends(require_role("ARRENDADOR")),
 ):
     contrato, _, room, tenant = _own_contract_bundle(db, landlord, contract_id)
-    doc = _ensure_contract_pdf(db, contrato, room, landlord, tenant)
+    extras = load_contract_extras(
+        contrato.id,
+        default_dia_pago=min(28, max(1, contrato.fecha_inicio.day)),
+        landlord_id=landlord.id,
+        tenant_id=tenant.id,
+    )
+    faltantes: list[str] = []
+    if not (extras.arrendador_ine and extras.arrendador_ine.verificado and extras.arrendador_ine.clave_elector):
+        faltantes.append("Arrendador")
+    if not (extras.inquilino_ine and extras.inquilino_ine.verificado and extras.inquilino_ine.clave_elector):
+        faltantes.append("Inquilino")
+    if faltantes:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Para descargar el contrato es obligatorio que ambas partes acrediten los datos de su INE (falta: {', '.join(faltantes)}).",
+        )
+
+    doc = _ensure_contract_pdf(db, contrato, room, landlord, tenant, force_regenerate=True)
     path = resolve_private_pdf(doc.url_archivo)
     if path is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "El archivo PDF no está disponible.")
@@ -1115,3 +1489,169 @@ def evaluate_tenant(
     db.add(ev)
     db.commit()
     return DecisionOut(id=ev.id, estado="REGISTRADA")
+
+
+# ---------------------------------------------------------------------------
+# Perfil, foto y preferencias de convivencia del arrendador
+# ---------------------------------------------------------------------------
+
+
+class LandlordProfileOut(BaseModel):
+    nombre: str
+    apellidos: str
+    email: str
+    telefono: str | None
+    foto: str | None
+    fecha_nacimiento: date | None
+    occupation: str
+    schedule: str
+    has_pets: bool
+    tenant_occupation: str
+    tenant_schedule: str
+    tenant_cleanliness: str
+    visits_allowed: str
+    pets_allowed: str
+    smoking: str
+    age_range: str
+    gender_preference: str
+    perfil_completo: bool
+
+
+class LandlordAvatarOut(BaseModel):
+    foto: str | None
+
+
+def _landlord_profile_out(user: Usuario) -> LandlordProfileOut:
+    p, pref = user.perfil, user.preferencias
+    occ_norm = norm(p.ocupacion) if p else None
+    occupation = occ_norm if occ_norm in ("student", "professional", "other") else ("other" if (p and p.ocupacion) else "professional")
+
+    sched_norm = norm(p.horario_actividad) if p else None
+    schedule = sched_norm if sched_norm in ("day", "night", "mixed") else "day"
+
+    t_occ = norm(pref.ocupacion_preferida) if pref else None
+    tenant_occupation = t_occ if t_occ in ("any", "student", "professional") else "any"
+
+    t_sched = norm(pref.horario_preferido) if pref else None
+    tenant_schedule = t_sched if t_sched in ("any", "day", "night") else "any"
+
+    t_clean = norm(pref.limpieza_preferida) if pref else None
+    tenant_cleanliness = t_clean if t_clean in ("high", "medium", "low") else "high"
+
+    v_allow = norm(pref.visitas_permitidas) if pref else None
+    visits_allowed = v_allow if v_allow in ("none", "some", "many") else "some"
+
+    if pref and pref.mascotas_permitidas in ("no", "small", "yes"):
+        pets_allowed = pref.mascotas_permitidas
+    elif pref and pref.mascotas:
+        pets_allowed = "yes"
+    else:
+        pets_allowed = "no"
+
+    smoking = "any" if (pref and pref.fumar) else "no"
+    age_range = age_range_code(pref.edad_minima, pref.edad_maxima) if pref else "any"
+    gender = pref.genero_preferido if (pref and pref.genero_preferido in ("any", "female", "male")) else "any"
+
+    return LandlordProfileOut(
+        nombre=user.nombre,
+        apellidos=" ".join(x for x in (user.paterno, user.materno) if x),
+        email=user.email,
+        telefono=user.telefono,
+        foto=user.foto,
+        fecha_nacimiento=user.fecha_nacimiento,
+        occupation=occupation,
+        schedule=schedule,
+        has_pets=bool(p and p.mascotas),
+        tenant_occupation=tenant_occupation,
+        tenant_schedule=tenant_schedule,
+        tenant_cleanliness=tenant_cleanliness,
+        visits_allowed=visits_allowed,
+        pets_allowed=pets_allowed,
+        smoking=smoking,
+        age_range=age_range,
+        gender_preference=gender,
+        perfil_completo=bool(user.fecha_nacimiento and pref is not None),
+    )
+
+
+@router.get("/perfil", response_model=LandlordProfileOut)
+def get_landlord_profile(landlord: Usuario = Depends(require_role("ARRENDADOR"))):
+    return _landlord_profile_out(landlord)
+
+
+@router.put("/perfil", response_model=LandlordProfileOut)
+def update_landlord_profile(
+    data: LandlordProfileUpdateIn,
+    db: Session = Depends(get_db),
+    landlord: Usuario = Depends(require_role("ARRENDADOR")),
+):
+    partes = data.apellidos.split()
+    landlord.nombre = data.nombre
+    landlord.paterno = partes[0]
+    landlord.materno = " ".join(partes[1:]) or None
+    landlord.telefono = data.telefono
+    landlord.fecha_nacimiento = data.fecha_nacimiento
+
+    perfil = landlord.perfil or Perfil()
+    perfil.ocupacion = data.occupation
+    perfil.horario_actividad = data.schedule
+    perfil.mascotas = data.has_pets
+    landlord.perfil = perfil
+
+    low, high = age_range_bounds(data.age_range)
+    pref = landlord.preferencias or Preferencias()
+    pref.ocupacion_preferida = data.tenant_occupation
+    pref.horario_preferido = data.tenant_schedule
+    pref.limpieza_preferida = data.tenant_cleanliness
+    pref.visitas_permitidas = data.visits_allowed
+    pref.mascotas_permitidas = data.pets_allowed
+    pref.mascotas = data.pets_allowed in ("small", "yes")
+    pref.fumar = data.smoking == "any"
+    pref.edad_minima = low
+    pref.edad_maxima = high
+    pref.genero_preferido = data.gender_preference
+    landlord.preferencias = pref
+
+    db.commit()
+    db.refresh(landlord)
+    return _landlord_profile_out(landlord)
+
+
+@router.post("/perfil/foto", response_model=LandlordAvatarOut)
+def upload_landlord_photo(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    landlord: Usuario = Depends(require_role("ARRENDADOR")),
+):
+    data = file.file.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "La fotografía de perfil supera los 5 MB."
+        )
+    ext = detect_extension(data)
+    if ext is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Selecciona una imagen válida en formato JPG, PNG o WebP.",
+        )
+
+    old_photo = landlord.foto
+    new_url = save_image(data, ext, f"perfiles/{landlord.id}")
+    landlord.foto = new_url
+    db.commit()
+    if old_photo:
+        delete_image(old_photo)
+    return LandlordAvatarOut(foto=new_url)
+
+
+@router.delete("/perfil/foto", response_model=LandlordAvatarOut)
+def delete_landlord_photo(
+    db: Session = Depends(get_db),
+    landlord: Usuario = Depends(require_role("ARRENDADOR")),
+):
+    old_photo = landlord.foto
+    landlord.foto = None
+    db.commit()
+    if old_photo:
+        delete_image(old_photo)
+    return LandlordAvatarOut(foto=None)
